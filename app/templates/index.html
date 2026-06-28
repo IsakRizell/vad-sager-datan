@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vad säger datan?</title>
+<style>
+  :root {
+    --bg: #0e0f12; --fg: #e6e6e6; --muted: #9aa0a6;
+    --accent: #4ea3ff; --tool: #7c8a99; --err: #ff7a7a; --card: #161821;
+    --border: #2a2d36;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: var(--bg); color: var(--fg); line-height: 1.55;
+  }
+  main { max-width: 780px; margin: 0 auto; padding: 32px 20px 80px; }
+  h1 { font-size: 1.8rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 28px; }
+  textarea {
+    width: 100%; min-height: 140px; padding: 14px;
+    background: var(--card); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 10px;
+    font-family: inherit; font-size: 0.95rem; resize: vertical;
+  }
+  textarea:focus { outline: none; border-color: var(--accent); }
+  button {
+    margin-top: 12px; padding: 11px 22px;
+    background: var(--accent); color: #0a1320;
+    border: none; border-radius: 8px;
+    font-weight: 600; cursor: pointer; font-size: 0.95rem;
+  }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  #output {
+    margin-top: 28px; padding: 20px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    min-height: 60px; display: none;
+  }
+  #output.active { display: block; }
+  .tool {
+    color: var(--tool); font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 0.82rem; margin: 6px 0; opacity: 0.85;
+  }
+  .err { color: var(--err); }
+  .answer h1, .answer h2, .answer h3 { line-height: 1.3; margin: 18px 0 8px; }
+  .answer h2 { font-size: 1.15rem; }
+  .answer h3 { font-size: 1rem; }
+  .answer table { border-collapse: collapse; margin: 10px 0; font-size: 0.92rem; }
+  .answer th, .answer td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+  .answer th { background: #1c1f2a; }
+  .answer ul { padding-left: 20px; }
+  .answer code { background: #1c1f2a; padding: 1px 6px; border-radius: 4px; font-size: 0.88em; }
+  .examples { margin-top: 14px; font-size: 0.85rem; color: var(--muted); }
+  .examples a {
+    color: var(--accent); text-decoration: none;
+    margin-right: 14px; cursor: pointer;
+  }
+  .examples a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Vad säger datan?</h1>
+  <p class="sub">Klistra in ett politiker-citat eller debattartikel. Vi testar de testbara påståendena mot SCB:s statistik.</p>
+
+  <form id="form">
+    <textarea id="quote" placeholder="T.ex. en debattartikel, ett uttalande från en politiker, eller ett citat ur en nyhetsartikel..."></textarea>
+    <button type="submit" id="submit">Faktakolla</button>
+  </form>
+  <div class="examples">
+    Testa:
+    <a data-fill="Sverige är i en djup lågkonjunktur men svensk ekonomi är inte i kris.">lågkonjunktur</a>
+    <a data-fill="Matpriserna har skjutit i höjden under Tidöregeringens tid vid makten. Hyrorna har gått upp historiskt mycket, men barnbidraget ligger på samma nivå sedan 2018. Över 700 000 personer lever i fattigdom i Sverige. Det är dubbelt så många som när regeringen Kristersson tillträdde.">fattigdom</a>
+  </div>
+
+  <div id="output">
+    <div id="answer" class="answer"></div>
+  </div>
+</main>
+
+<script>
+const form = document.getElementById('form');
+const quoteEl = document.getElementById('quote');
+const submitEl = document.getElementById('submit');
+const outputEl = document.getElementById('output');
+const answerEl = document.getElementById('answer');
+
+document.querySelectorAll('.examples a').forEach(a => {
+  a.addEventListener('click', (e) => { e.preventDefault(); quoteEl.value = a.dataset.fill; quoteEl.focus(); });
+});
+
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const quote = quoteEl.value.trim();
+  if (!quote) return;
+
+  submitEl.disabled = true;
+  submitEl.textContent = 'Granskar...';
+  outputEl.classList.add('active');
+  answerEl.innerHTML = '';
+
+  // We keep streamed text in a buffer that we re-render as markdown.
+  // Tool-call lines are appended as separate DOM nodes that survive re-renders.
+  let textBuffer = '';
+  let answerContainer = document.createElement('div');
+  answerEl.appendChild(answerContainer);
+
+  const newAnswerContainer = () => {
+    answerContainer = document.createElement('div');
+    answerEl.appendChild(answerContainer);
+    textBuffer = '';
+  };
+  const renderText = () => { answerContainer.innerHTML = renderMarkdown(textBuffer); };
+  const appendTool = (text, klass = 'tool') => {
+    const div = document.createElement('div');
+    div.className = klass;
+    div.textContent = text;
+    answerEl.appendChild(div);
+    newAnswerContainer();
+  };
+
+  try {
+    const res = await fetch('/factcheck', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quote }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
+      answerEl.innerHTML = `<span class="err">Fel: ${escapeHtml(err.detail || res.status)}</span>`;
+      return;
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      const events = pending.split('\n\n');
+      pending = events.pop();
+      for (const raw of events) {
+        if (!raw.trim()) continue;
+        const lines = raw.split('\n');
+        let type = 'text';
+        let data = '';
+        for (const line of lines) {
+          if (line.startsWith('event: ')) type = line.slice(7).trim();
+          else if (line.startsWith('data: ')) data = line.slice(6);
+        }
+        if (!data) continue;
+        let parsed;
+        try { parsed = JSON.parse(data); } catch { parsed = data; }
+        if (type === 'text') {
+          textBuffer += parsed;
+          renderText();
+        } else if (type === 'tool') {
+          appendTool(parsed);
+        } else if (type === 'error') {
+          appendTool('Fel: ' + parsed, 'tool err');
+        } else if (type === 'done') {
+          // no-op
+        }
+      }
+    }
+  } catch (err) {
+    appendTool('Anslutningsfel: ' + err.message, 'tool err');
+  } finally {
+    submitEl.disabled = false;
+    submitEl.textContent = 'Faktakolla';
+  }
+});
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// Minimal markdown: headings, bold, italic, code, tables, lists, paragraphs.
+function renderMarkdown(md) {
+  let s = escapeHtml(md);
+  // Tables
+  s = s.replace(/^\|(.+)\|[ \t]*\n\|([\s:|\-]+)\|[ \t]*\n((?:\|.*\|[ \t]*\n?)+)/gm, (_m, hdr, _sep, rows) => {
+    const ths = hdr.split('|').map(c => c.trim()).filter(c => c.length).map(c => `<th>${c}</th>`).join('');
+    const trs = rows.trim().split('\n').map(line => {
+      const tds = line.replace(/^\||\|$/g, '').split('|').map(c => c.trim()).map(c => `<td>${c}</td>`).join('');
+      return `<tr>${tds}</tr>`;
+    }).join('');
+    return `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
+  });
+  // Headings
+  s = s.replace(/^### (.+)$/gm, '<h3>$1</h3>');
+  s = s.replace(/^## (.+)$/gm, '<h2>$1</h2>');
+  s = s.replace(/^# (.+)$/gm, '<h1>$1</h1>');
+  // Bullet lists
+  s = s.replace(/(?:^[-*] .+\n?)+/gm, (block) => {
+    const items = block.trim().split('\n').map(l => `<li>${l.replace(/^[-*] /, '')}</li>`).join('');
+    return `<ul>${items}</ul>`;
+  });
+  // Inline: bold, italic, code
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(?<![*\w])\*([^*\n]+)\*(?!\w)/g, '<em>$1</em>');
+  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  // Paragraphs
+  return s.replace(/\n\n/g, '<br><br>').replace(/\n/g, '<br>');
+}
+</script>
+</body>
+</html>
